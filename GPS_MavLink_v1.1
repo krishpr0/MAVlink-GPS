@@ -1,0 +1,174 @@
+```
+#include <TinyGPS++.h>
+#include <HardwareSerial.h>
+#include <MAVLink.h>
+
+// MAVLink system ID and component ID
+#define SYS_ID 1
+#define COMP_ID MAV_COMP_ID_AUTOPILOT1
+
+// Define missing MAVLink constants
+#ifndef MAV_PARAM_TYPE_INT8
+#define MAV_PARAM_TYPE_INT8 1
+#endif
+#ifndef MAV_TYPE_QUADROTOR
+#define MAV_TYPE_QUADROTOR 2
+#endif
+#ifndef MAV_AUTOPILOT_GENERIC
+#define MAV_AUTOPILOT_GENERIC 0
+#endif
+#ifndef MAVLINK_MSG_ID_PARAM_REQUEST_LIST
+#define MAVLINK_MSG_ID_PARAM_REQUEST_LIST 37
+#endif
+#ifndef MAVLINK_MSG_ID_SYSTEM_TIME
+#define MAVLINK_MSG_ID_SYSTEM_TIME 2
+#endif
+
+// GPS UART (UART2, GPIO 16=RX, 17=TX for u-blox)
+HardwareSerial gpsSerial(2);
+TinyGPSPlus gps;
+
+// Buffer for debug messages to avoid mixing with MAVLink packets
+String debugBuffer = "";
+
+// Function to send MAVLink GPS_RAW_INT message
+void send_gps_raw_int(float lat, float lon, float alt, uint8_t fix_type, uint8_t satellites) {
+  mavlink_message_t msg;
+  uint8_t buf[MAVLINK_MAX_PACKET_LEN];
+  uint16_t len;
+
+  mavlink_msg_gps_raw_int_pack(
+    SYS_ID, COMP_ID, &msg,
+    micros(), (uint8_t)fix_type, (int32_t)(lat * 1e7), (int32_t)(lon * 1e7), (int32_t)(alt * 1000),
+    65535, 65535, 0, 0, satellites, 0, 0, 0, 0, 0, 0
+  );
+
+  len = mavlink_msg_to_send_buffer(buf, &msg);
+  Serial.write(buf, len);
+  debugBuffer += "Sent GPS_RAW_INT\n";
+}
+
+// Function to send MAVLink HEARTBEAT message
+void send_heartbeat() {
+  mavlink_message_t msg;
+  uint8_t buf[MAVLINK_MAX_PACKET_LEN];
+  uint16_t len;
+
+  mavlink_msg_heartbeat_pack(
+    SYS_ID, COMP_ID, &msg,
+    MAV_TYPE_QUADROTOR, MAV_AUTOPILOT_GENERIC, MAV_MODE_FLAG_MANUAL_INPUT_ENABLED, 0, MAV_STATE_STANDBY
+  );
+
+  len = mavlink_msg_to_send_buffer(buf, &msg);
+  Serial.write(buf, len);
+  debugBuffer += "Sent HEARTBEAT\n";
+}
+
+// Function to send MAVLink SYSTEM_TIME message
+void send_system_time() {
+  mavlink_message_t msg;
+  uint8_t buf[MAVLINK_MAX_PACKET_LEN];
+  uint16_t len;
+
+  mavlink_msg_system_time_pack(
+    SYS_ID, COMP_ID, &msg,
+    micros(), millis()
+  );
+
+  len = mavlink_msg_to_send_buffer(buf, &msg);
+  Serial.write(buf, len);
+  debugBuffer += "Sent SYSTEM_TIME\n";
+}
+
+// Function to send a PARAM_VALUE response with zero parameters
+void send_param_response() {
+  mavlink_message_t msg;
+  uint8_t buf[MAVLINK_MAX_PACKET_LEN];
+  uint16_t len;
+
+  mavlink_msg_param_value_pack(
+    SYS_ID, COMP_ID, &msg,
+    "", 0, MAV_PARAM_TYPE_INT8, 0, 0
+  );
+
+  len = mavlink_msg_to_send_buffer(buf, &msg);
+  Serial.write(buf, len);
+  debugBuffer += "Sent PARAM_VALUE (empty)\n";
+}
+
+void setup() {
+  // USB-C serial for MAVLink and debugging
+  Serial.begin(57600);
+  // GPS serial for u-blox (try 38400 if 9600 fails)
+  gpsSerial.begin(9600, SERIAL_8N1, 16, 17);
+
+  while (!Serial) {
+    delay(10);
+  }
+  debugBuffer += "ESP32 GPS to MAVLink started\n";
+}
+
+void loop() {
+  // Read GPS data
+  static unsigned long last_gps_check = 0;
+  while (gpsSerial.available() > 0) {
+    char c = gpsSerial.read();
+    debugBuffer += c; // Buffer NMEA data
+    if (gps.encode(c)) {
+      if (gps.location.isValid() && gps.altitude.isValid()) {
+        float lat = gps.location.lat();
+        float lon = gps.location.lng();
+        float alt = gps.altitude.meters();
+        uint8_t fix_type = gps.satellites.isValid() && gps.satellites.value() >= 4 ? 3 : 2;
+        uint8_t satellites = gps.satellites.isValid() ? gps.satellites.value() : 0;
+
+        send_gps_raw_int(lat, lon, alt, fix_type, satellites);
+        debugBuffer += "GPS Fix: Lat=" + String(lat, 6) + ", Lon=" + String(lon, 6) +
+                       ", Alt=" + String(alt) + ", Sats=" + String(satellites) +
+                       (fix_type == 3 ? " (3D Fix)\n" : " (2D Fix)\n");
+      } else {
+        uint8_t satellites = gps.satellites.isValid() ? gps.satellites.value() : 0;
+        debugBuffer += "Waiting for GPS fix... Satellites: " + String(satellites) + "\n";
+      }
+    }
+  }
+
+  // Check for GPS timeout
+  if (millis() - last_gps_check >= 1000) {
+    if (gpsSerial.available() <= 0) {
+      debugBuffer += "No GPS data received\n";
+    }
+    last_gps_check = millis();
+  }
+
+  // Handle incoming MAVLink messages
+  while (Serial.available() > 0) {
+    mavlink_message_t msg;
+    mavlink_status_t status;
+
+    if (mavlink_parse_char(MAVLINK_COMM_0, Serial.read(), &msg, &status)) {
+      debugBuffer += "Received MAVLink msg ID: " + String(msg.msgid) + "\n";
+      if (msg.msgid == MAVLINK_MSG_ID_PARAM_REQUEST_LIST) {
+        debugBuffer += "Received PARAM_REQUEST_LIST\n";
+        send_param_response();
+      }
+    }
+  }
+
+  // Send heartbeat, system time, and param response every 0.5 seconds
+  static unsigned long last_heartbeat = 0;
+  if (millis() - last_heartbeat >= 500) {
+    send_heartbeat();
+    send_system_time();
+    send_param_response();
+    // Print buffered debug output
+    if (debugBuffer.length() > 0) {
+      Serial.print(debugBuffer);
+      debugBuffer = "";
+    }
+    last_heartbeat = millis();
+  }
+
+  delay(50);
+}
+```
